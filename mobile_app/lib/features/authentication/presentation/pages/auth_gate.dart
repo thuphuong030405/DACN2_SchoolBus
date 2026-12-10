@@ -10,6 +10,7 @@ import 'login_page.dart';
 import 'package:mobile_app/features/authentication/presentation/pages/admin_home_page.dart';
 import 'package:mobile_app/features/authentication/presentation/pages/driver_home_page.dart';
 import 'package:mobile_app/features/authentication/presentation/pages/parent_home_page.dart';
+import 'package:mobile_app/features/home/presentation/pages/driver/driver_shell.dart';
 
 // Gọi TeacherShell thay vì TeacherHomePage trực tiếp
 import 'package:mobile_app/features/home/presentation/teacher/layouts/teacher_shell.dart';
@@ -108,7 +109,7 @@ class AuthGate extends ConsumerWidget {
     return _withChatbot(TeacherShell(user: user), 'giáo viên');
 
   case UserRole.driver:
-    return _withChatbot(DriverHomePage(user: user), 'tài xế');
+    return _withChatbot(const DriverShell(), 'tài xế');
 
   case UserRole.parent:
     return _withChatbot(ParentShell(), 'phụ huynh');
