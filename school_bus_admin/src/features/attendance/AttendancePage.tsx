@@ -5,7 +5,7 @@ import { useAttendance } from './hooks/useAttendance'
 import { AttendanceStats } from './components/AttendanceStats'
 import { AttendanceTable, type FilterTab } from './components/AttendanceTable'
 import { AttendanceSidebar } from './components/AttendanceSidebar'
-import type { StudentAttendanceRow, TripOption } from './types'
+import type { TripOption } from './types'
 
 function formatVietnameseDate(dateStr?: string): string {
   const date = dateStr ? new Date(`${dateStr}T00:00:00+07:00`) : new Date()
@@ -34,7 +34,6 @@ export function AttendancePage() {
     tripsQuery,
     tripAttendanceQuery,
     overviewQuery,
-    manualCheckInMutation,
     completeTripMutation,
   } = useAttendance(selectedTrip)
 
@@ -97,19 +96,6 @@ export function AttendancePage() {
     queryClient.invalidateQueries({ queryKey: ['attendance-overview'] })
   }
 
-  const handleManualCheckIn = async (row: StudentAttendanceRow) => {
-    if (!selectedTrip) return
-    try {
-      await manualCheckInMutation.mutateAsync({
-        tripId: selectedTrip.trip_id,
-        studentId: row.student_id,
-        pickupStopId: row.pickup_stop_id,
-      })
-    } catch (err: any) {
-      alert(`Lỗi điểm danh tay: ${err?.message || 'Không thể lưu điểm danh'}`)
-    }
-  }
-
   const handleCompleteTrip = async () => {
     if (!selectedTrip) return
     if (tripStats.onBusCount > 0) {
@@ -168,8 +154,6 @@ export function AttendancePage() {
           activeTab={activeTab}
           onTabChange={setActiveTab}
           stats={tripStats}
-          isCheckingIn={manualCheckInMutation.isPending}
-          onManualCheckIn={handleManualCheckIn}
         />
 
         <AttendanceSidebar

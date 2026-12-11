@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Check, ChevronDown } from 'lucide-react'
+import { ChevronDown } from 'lucide-react'
 import type { StudentAttendanceRow, TripOption } from '../types'
 
 export type FilterTab = 'ALL' | 'BOARDED' | 'PENDING' | 'ABSENT'
@@ -19,8 +19,6 @@ interface AttendanceTableProps {
     absentCount: number
     progressPercent: number
   }
-  isCheckingIn: boolean
-  onManualCheckIn: (row: StudentAttendanceRow) => void
 }
 
 const avatarPalette = [
@@ -55,8 +53,6 @@ export function AttendanceTable({
   activeTab,
   onTabChange,
   stats,
-  isCheckingIn,
-  onManualCheckIn,
 }: AttendanceTableProps) {
   const [isTripMenuOpen, setIsTripMenuOpen] = useState(false)
 
@@ -231,8 +227,8 @@ export function AttendanceTable({
                     )}
                   </td>
 
-                <td className="py-3 pl-2 pr-2">
-                    <div className="flex items-center justify-between gap-2.5">
+                  <td className="py-3 pl-2 pr-2">
+                    <div className="flex items-center gap-2.5">
                       {isBoarded && (
                         <span
                           style={
@@ -253,26 +249,9 @@ export function AttendanceTable({
                       )}
 
                       {row.status === 'PENDING' && (
-                        <>
-                          <span className="inline-flex shrink-0 whitespace-nowrap rounded-full bg-rose-50 px-3 py-1 text-[11px] font-semibold text-rose-600 ring-1 ring-inset ring-rose-200/70">
-                            Chưa lên xe
-                          </span>
-
-                          <button
-                            type="button"
-                            disabled={isCheckingIn}
-                            onClick={() => onManualCheckIn(row)}
-                            style={{
-                              backgroundColor: '#feffb3',
-                              color: '#713F12',
-                              border: '1px solid #faf615',
-                            }}
-                            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-1 text-xs font-bold shadow-2xs transition-all hover:brightness-95 active:scale-[0.98] disabled:opacity-50"
-                          >
-                            <Check className="size-3.5 stroke-[2.5]" />
-                            Điểm danh tay
-                          </button>
-                        </>
+                        <span className="inline-flex shrink-0 whitespace-nowrap rounded-full bg-rose-50 px-3 py-1 text-[11px] font-semibold text-rose-600 ring-1 ring-inset ring-rose-200/70">
+                          Chưa lên xe
+                        </span>
                       )}
 
                       {row.status === 'ABSENT' && (
