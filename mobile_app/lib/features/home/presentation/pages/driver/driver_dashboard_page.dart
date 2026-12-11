@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -16,10 +18,21 @@ class _DriverDashboardPageState extends State<DriverDashboardPage> {
   late Future<List<TripRow>> _tripsFuture;
   String _driverName = 'Tài xế';
 
+  Timer? _gpsTimer;
+  String? _activeGpsTripId;
+  bool _isTrackingGps = false;
+  String _gpsStatusText = 'Chưa kích hoạt GPS';
+
   @override
   void initState() {
     super.initState();
     _tripsFuture = _loadTodayAssignedTrips();
+  }
+
+  @override
+  void dispose() {
+    _gpsTimer?.cancel();
+    super.dispose();
   }
 
   Future<List<TripRow>> _loadTodayAssignedTrips() async {
@@ -63,7 +76,119 @@ class _DriverDashboardPageState extends State<DriverDashboardPage> {
         .eq('trip_date', today)
         .order('start_at', ascending: true);
 
-    return List<TripRow>.from(data);
+    final trips = List<TripRow>.from(data);
+
+    // Tự động bật/tắt phát GPS theo chuyến đang chạy (IN_PROGRESS)
+    final inProgressTrip = trips.cast<TripRow?>().firstWhere(
+          (t) => (t?['status'] ?? '').toString().toUpperCase() == 'IN_PROGRESS',
+          orElse: () => null,
+        );
+
+    if (inProgressTrip != null) {
+      _startGpsTracking(inProgressTrip['trip_id'].toString());
+    } else {
+      _stopGpsTracking();
+    }
+
+    return trips;
+  }
+
+  // =========================================================
+  // DỊCH VỤ PHÁT TỌA ĐỘ GPS THỰC LÊN SUPABASE (MỖI 5 GIÂY)
+  // =========================================================
+
+  Future<void> _startGpsTracking(String tripId) async {
+    if (_activeGpsTripId == tripId && _gpsTimer != null && _gpsTimer!.isActive) {
+      return;
+    }
+
+    _gpsTimer?.cancel();
+    _activeGpsTripId = tripId;
+
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      if (mounted) {
+        setState(() {
+          _isTrackingGps = false;
+          _gpsStatusText = 'Vui lòng bật GPS trên thiết bị';
+        });
+      }
+      return;
+    }
+
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+    if (permission == LocationPermission.denied ||
+        permission == LocationPermission.deniedForever) {
+      if (mounted) {
+        setState(() {
+          _isTrackingGps = false;
+          _gpsStatusText = 'Chưa cấp quyền vị trí GPS';
+        });
+      }
+      return;
+    }
+
+    // Gửi ngay lần đầu tiên
+    await _pushCurrentLocation(tripId);
+
+    // Lặp lại mỗi 5 giây
+    _gpsTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      _pushCurrentLocation(tripId);
+    });
+  }
+
+  Future<void> _pushCurrentLocation(String tripId) async {
+    try {
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+        ),
+      );
+
+      final speedKmh = pos.speed >= 0 ? (pos.speed * 3.6) : 0.0;
+      final heading = (pos.heading >= 0 && pos.heading < 360) ? pos.heading : 0.0;
+
+      await _supabase.from('gps_locations').insert({
+        'trip_id': tripId,
+        'latitude': pos.latitude,
+        'longitude': pos.longitude,
+        'speed': double.parse(speedKmh.toStringAsFixed(1)),
+        'heading': double.parse(heading.toStringAsFixed(1)),
+        'accuracy': double.parse(pos.accuracy.toStringAsFixed(1)),
+        'recorded_at': DateTime.now().toUtc().toIso8601String(),
+      });
+
+      if (mounted) {
+        setState(() {
+          _isTrackingGps = true;
+          _gpsStatusText =
+              'Đang phát GPS (${pos.latitude.toStringAsFixed(4)}, ${pos.longitude.toStringAsFixed(4)})';
+        });
+      }
+    } catch (e) {
+      debugPrint('Lỗi gửi GPS: $e');
+      if (mounted) {
+        setState(() {
+          _isTrackingGps = false;
+          _gpsStatusText = 'Mất tín hiệu GPS tạm thời';
+        });
+      }
+    }
+  }
+
+  void _stopGpsTracking() {
+    _gpsTimer?.cancel();
+    _gpsTimer = null;
+    _activeGpsTripId = null;
+    if (mounted) {
+      setState(() {
+        _isTrackingGps = false;
+        _gpsStatusText = 'Chưa kích hoạt GPS';
+      });
+    }
   }
 
   void _refreshTrips() {
@@ -462,6 +587,51 @@ class _DriverDashboardPageState extends State<DriverDashboardPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // Hiển thị trạng thái phát GPS trực tiếp khi chuyến đang chạy
+                if (status == 'IN_PROGRESS') ...[
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: _isTrackingGps
+                          ? const Color(0xFFECFDF5)
+                          : const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: _isTrackingGps
+                            ? const Color(0xFFA7F3D0)
+                            : const Color(0xFFFDE68A),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          _isTrackingGps
+                              ? Icons.gps_fixed_rounded
+                              : Icons.gps_not_fixed_rounded,
+                          size: 16,
+                          color: _isTrackingGps
+                              ? const Color(0xFF059669)
+                              : const Color(0xFFD97706),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _gpsStatusText,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: _isTrackingGps
+                                  ? const Color(0xFF065F46)
+                                  : const Color(0xFF92400E),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   crossAxisAlignment: CrossAxisAlignment.start,
