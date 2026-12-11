@@ -19,7 +19,7 @@ class ChatbotFab extends StatefulWidget {
   const ChatbotFab({
     super.key,
     this.userRole,
-    this.bottom = 85,
+    this.bottom = 105,
     this.right = 16,
   });
 

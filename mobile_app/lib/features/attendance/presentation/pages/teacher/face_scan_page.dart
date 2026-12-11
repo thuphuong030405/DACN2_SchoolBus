@@ -1,14 +1,12 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../../students/data/services/face_embedding_helper.dart';
-import '../../../../students/data/services/mobile_facenet_service.dart'; // 🟢 Import Service AI MobileFaceNet
+import '../../../../students/data/services/mobile_facenet_service.dart';
 
 import 'package:mobile_app/core/offline/offline_store.dart';
 
@@ -52,13 +50,14 @@ class _FaceScanPageState extends State<FaceScanPage>
 
   CameraController? _cameraController;
   List<CameraDescription>? _cameras;
+  int _selectedCameraIndex = 0;
   bool _isCameraInitialized = false;
+  bool _isFlashOn = false;
   bool _isScanning = true;
   bool _isProcessingAI = false;
   _ScanNotice? _notice;
-  Timer? _noticeTimer;  
+  Timer? _noticeTimer;
   bool _busy = false;
-
 
   final FaceDetector _faceDetector = FaceDetector(
     options: FaceDetectorOptions(
@@ -68,24 +67,26 @@ class _FaceScanPageState extends State<FaceScanPage>
     ),
   );
 
-  // 🟢 Service AI MobileFaceNet
   final MobileFaceNetService _faceNetService = MobileFaceNetService();
 
   Map<String, dynamic>? _scannedStudent;
-  int _boardedCount = 0;
-  int _totalCount = 0;
 
   late AnimationController _animationController;
   late Animation<double> _scanAnimation;
+
+  late final ValueNotifier<String> _direction =
+      widget.directionNotifier ?? ValueNotifier<String>('PICKUP');
+  bool get _isDropoff => _direction.value == 'DROPOFF';
 
   @override
   void initState() {
     super.initState();
     _initAnimation();
     _initCamera();
-    _fetchTripStats();
     _direction.addListener(_onDirectionChanged);
-    _faceNetService.loadModel().catchError((e) => debugPrint('🔴 Lỗi nạp model: $e'));
+    _faceNetService
+        .loadModel()
+        .catchError((e) => debugPrint('🔴 Lỗi nạp model: $e'));
   }
 
   void _initAnimation() {
@@ -99,52 +100,34 @@ class _FaceScanPageState extends State<FaceScanPage>
     );
   }
 
-  Widget _modeButton(String value, String label, Color color) {
-    final selected = _direction.value == value;
-    final locked = _isProcessingAI || _scannedStudent != null;
-    return Expanded(
-      child: GestureDetector(
-        onTap: locked ? null : () => _direction.value = value,
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: selected ? color : Colors.transparent,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: selected ? Colors.white : Colors.white70,
-              fontWeight: FontWeight.bold,
-              fontSize: 12,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-  late final ValueNotifier<String> _direction =
-      widget.directionNotifier ?? ValueNotifier<String>('PICKUP');
-  bool get _isDropoff => _direction.value == 'DROPOFF';
-
   void _onDirectionChanged() {
     if (!mounted) return;
     setState(() {});
-    _fetchTripStats(); // đổi chế độ thì đếm lại cho đúng
   }
-  Future<void> _initCamera() async {
+
+  Future<void> _initCamera([int? cameraIndex]) async {
     try {
-      OfflineStore.roster(tripId: widget.tripId, name: 'face', fetch: _fetchFaceRoster)
-      .catchError((_) => <Map<String, dynamic>>[]);
+      OfflineStore.roster(
+        tripId: widget.tripId,
+        name: 'face',
+        fetch: _fetchFaceRoster,
+      ).catchError((_) => []);
 
-      _cameras = await availableCameras();
+      _cameras ??= await availableCameras();
       if (_cameras != null && _cameras!.isNotEmpty) {
-        final camera = _cameras!.firstWhere(
-          (cam) => cam.lensDirection == CameraLensDirection.front,
-          orElse: () => _cameras!.first,
-        );
+        if (cameraIndex != null) {
+          _selectedCameraIndex = cameraIndex % _cameras!.length;
+        } else {
+          final frontIdx = _cameras!.indexWhere(
+            (cam) => cam.lensDirection == CameraLensDirection.front,
+          );
+          _selectedCameraIndex = frontIdx >= 0 ? frontIdx : 0;
+        }
 
+        await _stopLiveFaceDetection();
+        await _cameraController?.dispose();
+
+        final camera = _cameras![_selectedCameraIndex];
         _cameraController = CameraController(
           camera,
           ResolutionPreset.medium,
@@ -153,6 +136,8 @@ class _FaceScanPageState extends State<FaceScanPage>
         );
 
         await _cameraController!.initialize();
+        _isFlashOn = false;
+
         if (mounted) {
           setState(() => _isCameraInitialized = true);
           _startLiveFaceDetection();
@@ -160,6 +145,24 @@ class _FaceScanPageState extends State<FaceScanPage>
       }
     } catch (e) {
       debugPrint('Lỗi khởi tạo Camera: $e');
+    }
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras == null || _cameras!.length < 2 || _isProcessingAI) return;
+    setState(() => _isCameraInitialized = false);
+    await _initCamera(_selectedCameraIndex + 1);
+  }
+
+  Future<void> _toggleFlash() async {
+    final cam = _cameraController;
+    if (cam == null || !cam.value.isInitialized) return;
+    try {
+      final nextState = !_isFlashOn;
+      await cam.setFlashMode(nextState ? FlashMode.torch : FlashMode.off);
+      if (mounted) setState(() => _isFlashOn = nextState);
+    } catch (e) {
+      debugPrint('Camera hiện tại không hỗ trợ đèn flash: $e');
     }
   }
 
@@ -196,14 +199,20 @@ class _FaceScanPageState extends State<FaceScanPage>
 
     cam.startImageStream((CameraImage image) async {
       if (!_isScanning || _busy || !mounted) return;
-      _busy = true; // khóa ngay trước mọi await
+      _busy = true;
 
       try {
         final inputImage = _inputImageFromCameraImage(image);
-        if (inputImage == null) { _busy = false; return; }
+        if (inputImage == null) {
+          _busy = false;
+          return;
+        }
 
         final faces = await _faceDetector.processImage(inputImage);
-        if (faces.isEmpty || !mounted) { _busy = false; return; }
+        if (faces.isEmpty || !mounted) {
+          _busy = false;
+          return;
+        }
 
         setState(() => _isProcessingAI = true);
         await _stopLiveFaceDetection();
@@ -241,93 +250,84 @@ class _FaceScanPageState extends State<FaceScanPage>
     ''').eq('trip_id', widget.tripId);
   }
 
-  Future<void> _processMobileFaceNetMatching(String imagePath, Face face) async {
+  Future<void> _processMobileFaceNetMatching(
+      String imagePath, Face face) async {
     try {
-      // 🟢 1. Trích xuất Vector Embedding 192 chiều từ mô hình AI MobileFaceNet
-      final List<double> liveEmbedding = await _faceNetService.extractEmbedding(imagePath, face);
+      final List<double> liveEmbedding =
+          await _faceNetService.extractEmbedding(imagePath, face);
       final String mode = _isDropoff ? 'DROPOFF' : 'PICKUP';
 
       if (liveEmbedding.isEmpty) {
-        debugPrint('❌ Không trích xuất được vector AI từ khuôn mặt quét.');
         if (mounted) setState(() => _isProcessingAI = false);
         _startLiveFaceDetection();
         return;
       }
 
-      // 2. Truy vấn tất cả học sinh trong chuyến xe
       final List listData = await OfflineStore.roster(
         tripId: widget.tripId,
         name: 'face',
-        preferCache: true,          // có bản trong máy thì dùng luôn, quét nhanh
+        preferCache: true,
         fetch: _fetchFaceRoster,
       );
 
       if (!mounted || _scannedStudent != null) return;
-      
+
       if (listData.isEmpty) {
         _showNotice(const _ScanNotice(
           type: _NoticeType.info,
           title: 'Chưa có danh sách học sinh',
           subtitle: 'Chuyến xe này chưa có dữ liệu điểm danh',
         ));
-        if (mounted) setState(() { _isScanning = false; _isProcessingAI = false; });
+        if (mounted) {
+          setState(() {
+            _isScanning = false;
+            _isProcessingAI = false;
+          });
+        }
         return;
       }
 
       Map<String, dynamic>? bestMatch;
       double highestSimilarity = -1.0;
 
-      debugPrint('=== 🔍 BẮT ĐẦU SO KHỚP MÔ HÌNH AI MOBILEFACENET (192 CHIỀU) ===');
-
       for (var record in listData) {
         final studentData = record['students'] as Map<String, dynamic>;
         final String studentName = studentData['full_name'] ?? 'Học sinh';
-        // Chỉ lấy vector đang hoạt động VÀ cùng mô hình (loại vector giả DEV-FAKE)
-        final embeddingsList = (studentData['face_embeddings'] as List<dynamic>?)
-            ?.where((e) =>
-                e['is_active'] != false &&
-                e['model_name'] == MobileFaceNetService.modelName)
-            .toList();
+        final embeddingsList =
+            (studentData['face_embeddings'] as List<dynamic>?)
+                ?.where((e) =>
+                    e['is_active'] != false &&
+                    e['model_name'] == MobileFaceNetService.modelName)
+                .toList();
 
         if (embeddingsList != null && embeddingsList.isNotEmpty) {
-          // Phụ huynh đăng ký 3 góc mặt: so với cả 3, lấy điểm cao nhất
           double similarity = -1.0;
           for (final emb in embeddingsList) {
             final raw = emb['embedding_data'];
             if (raw == null) continue;
             try {
               final dbEmbedding = FaceEmbeddingHelper.bytesToFloat32List(raw);
-              final s = FaceEmbeddingHelper.calculateCosineSimilarity(liveEmbedding, dbEmbedding);
+              final s = FaceEmbeddingHelper.calculateCosineSimilarity(
+                  liveEmbedding, dbEmbedding);
               if (s > similarity) similarity = s;
             } catch (e) {
               debugPrint('❌ Lỗi giải mã vector của $studentName: $e');
             }
           }
 
-          if (similarity >= 0) {
-            final double percentScore = (similarity * 100).clamp(0.0, 100.0);
-            debugPrint('👤 Học sinh: $studentName | AI Similarity: ${similarity.toStringAsFixed(4)} (${percentScore.toStringAsFixed(1)}%)');
-
-            if (similarity > highestSimilarity) {
-              highestSimilarity = similarity;
-              bestMatch = {
-                'attendance_id': record['attendance_id'],
-                'status': record['status'],
-                'student_data': studentData,
-                'similarity': similarity,
-              };
-            }
+          if (similarity >= 0 && similarity > highestSimilarity) {
+            highestSimilarity = similarity;
+            bestMatch = {
+              'attendance_id': record['attendance_id'],
+              'status': record['status'],
+              'student_data': studentData,
+              'similarity': similarity,
+            };
           }
-        } else {
-          debugPrint('⚠️ Học sinh $studentName chưa đăng ký khuôn mặt AI.');
         }
       }
 
       final double matchPercent = (highestSimilarity * 100).clamp(0.0, 100.0);
-      debugPrint('🏆 KẾT QUẢ TỐT NHẤT: ${bestMatch?['student_data']['full_name']} với điểm AI ${highestSimilarity.toStringAsFixed(4)} (${matchPercent.toStringAsFixed(1)}%)');
-      debugPrint('====================================================');
-
-      // 🟢 3. Ngưỡng chấp nhận khớp chuẩn mô hình MobileFaceNet AI (Đặt 0.65 = 65%)
       const double matchingThreshold = 0.65;
 
       if (bestMatch != null && highestSimilarity >= matchingThreshold) {
@@ -382,7 +382,8 @@ class _FaceScanPageState extends State<FaceScanPage>
               'name': studentName,
               'class': studentData['class_name'] ?? '',
               'avatar_url': studentData['avatar_url'],
-              'time': "${checkInTime.hour.toString().padLeft(2, '0')}:${checkInTime.minute.toString().padLeft(2, '0')}",
+              'time':
+                  "${checkInTime.hour.toString().padLeft(2, '0')}:${checkInTime.minute.toString().padLeft(2, '0')}",
               'confidence': "${matchPercent.toStringAsFixed(1)}%",
               'similarity_score': highestSimilarity,
               'stop': widget.stopName,
@@ -409,13 +410,13 @@ class _FaceScanPageState extends State<FaceScanPage>
       debugPrint('Lỗi so sánh AI: $e');
       if (mounted) setState(() => _isProcessingAI = false);
     } finally {
-      // Xóa file ảnh tạm sau khi trích xuất
       try {
         final file = File(imagePath);
         if (await file.exists()) await file.delete();
       } catch (_) {}
     }
   }
+
   void _showNotice(
     _ScanNotice n, {
     Duration duration = const Duration(seconds: 2),
@@ -431,23 +432,36 @@ class _FaceScanPageState extends State<FaceScanPage>
   Widget _buildNoticeCard(_ScanNotice n) {
     final (Color main, Color soft, IconData icon) = switch (n.type) {
       _NoticeType.success => (
-          const Color(0xFF15803D), const Color(0xFFDCFCE7), Icons.check_circle_rounded),
+          const Color(0xFF15803D),
+          const Color(0xFFDCFCE7),
+          Icons.check_circle_rounded
+        ),
       _NoticeType.warning => (
-          const Color(0xFFB45309), const Color(0xFFFEF3C7), Icons.info_rounded),
+          const Color(0xFFB45309),
+          const Color(0xFFFEF3C7),
+          Icons.info_rounded
+        ),
       _NoticeType.error => (
-          const Color(0xFFB91C1C), const Color(0xFFFEE2E2), Icons.cancel_rounded),
+          const Color(0xFFB91C1C),
+          const Color(0xFFFEE2E2),
+          Icons.cancel_rounded
+        ),
       _NoticeType.info => (
-          const Color(0xFF1D4ED8), const Color(0xFFDBEAFE), Icons.info_outline_rounded),
+          const Color(0xFF1D4ED8),
+          const Color(0xFFDBEAFE),
+          Icons.info_outline_rounded
+        ),
     };
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: soft, width: 1.5),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.18),
+            color: Colors.black.withValues(alpha: 0.24),
             blurRadius: 16,
             offset: const Offset(0, 6),
           ),
@@ -469,11 +483,11 @@ class _FaceScanPageState extends State<FaceScanPage>
               children: [
                 Text(
                   n.title,
-                  maxLines: 2,
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 14.5,
                     color: Color(0xFF0F172A),
                   ),
                 ),
@@ -483,7 +497,8 @@ class _FaceScanPageState extends State<FaceScanPage>
                     n.subtitle!,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                    style:
+                        const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                   ),
                 ],
               ],
@@ -501,7 +516,7 @@ class _FaceScanPageState extends State<FaceScanPage>
                 '${n.percent!.toStringAsFixed(1)}%',
                 style: TextStyle(
                   color: main,
-                  fontWeight: FontWeight.bold,
+                  fontWeight: FontWeight.w800,
                   fontSize: 12,
                 ),
               ),
@@ -512,77 +527,55 @@ class _FaceScanPageState extends State<FaceScanPage>
     );
   }
 
-  Future<void> _fetchTripStats() async {
-  try {
-    final res = await OfflineStore.roster(
-      tripId: widget.tripId,
-      name: 'face',
-      preferCache: true,
-      fetch: _fetchFaceRoster,
-    );
+  Future<void> _confirmAndScanNext() async {
+    if (_scannedStudent == null) return;
 
-    final total = res.length;
-    final boarded = res.where((e) => e['status'] == 'BOARDED').length;
-    final alighted = res.where((e) => e['status'] == 'ALIGHTED').length;
+    try {
+      final String attendanceId = _scannedStudent!['attendance_id'];
+      final String checkInTimeRaw = _scannedStudent!['check_in_time'];
+      final double confidenceScore =
+          _scannedStudent!['similarity_score'] ?? 0.95;
 
-    if (mounted) {
+      final bool dropoff = _scannedStudent!['mode'] == 'DROPOFF';
+      final double conf = double.parse(
+        confidenceScore.clamp(0.0, 1.0).toStringAsFixed(4),
+      );
+
+      final values = <String, dynamic>{
+        'status': dropoff ? 'ALIGHTED' : 'BOARDED',
+        'detection_method': 'AI',
+        'ai_confidence': conf,
+        if (dropoff)
+          'check_out_time': checkInTimeRaw
+        else
+          'check_in_time': checkInTimeRaw,
+        'recorded_by': _supabase.auth.currentUser?.id,
+      };
+
+      await OfflineStore.patchWhere(
+          'roster_', 'attendance_id', attendanceId, values);
+      await SyncService.enqueueUpdate(
+        table: 'attendance',
+        values: values,
+        matchColumn: 'attendance_id',
+        matchValue: attendanceId,
+      );
+      SyncService.flush();
+
       setState(() {
-        _totalCount = total;
-        _boardedCount = _isDropoff ? alighted : boarded + alighted;
+        _scannedStudent = null;
+        _isScanning = true;
+        _isProcessingAI = false;
       });
+
+      _startLiveFaceDetection();
+    } catch (e) {
+      debugPrint('Lỗi ghi nhận điểm danh: $e');
     }
-  } catch (e) {
-    debugPrint('Lỗi tải thống kê: $e');
   }
-}
-
-Future<void> _confirmAndScanNext() async {
-  if (_scannedStudent == null) return;
-
-  try {
-    final String attendanceId = _scannedStudent!['attendance_id'];
-    final String checkInTimeRaw = _scannedStudent!['check_in_time']; // đã sửa key
-    final double confidenceScore = _scannedStudent!['similarity_score'] ?? 0.95;
-
-    final bool dropoff = _scannedStudent!['mode'] == 'DROPOFF';
-    final double conf = double.parse(
-      confidenceScore.clamp(0.0, 1.0).toStringAsFixed(4),
-    );
-
-    final values = <String, dynamic>{
-      'status': dropoff ? 'ALIGHTED' : 'BOARDED',
-      'detection_method': 'AI',
-      'ai_confidence': conf,
-      if (dropoff) 'check_out_time': checkInTimeRaw else 'check_in_time': checkInTimeRaw,
-      'recorded_by': _supabase.auth.currentUser?.id,
-    };
-
-    // 1) Sửa ngay trong máy  2) Xếp hàng đợi  3) Có mạng thì đẩy luôn
-    await OfflineStore.patchWhere('roster_', 'attendance_id', attendanceId, values);
-    await SyncService.enqueueUpdate(
-      table: 'attendance',
-      values: values,
-      matchColumn: 'attendance_id',
-      matchValue: attendanceId,
-    );
-    SyncService.flush(); // không await
-
-    await _fetchTripStats();
-
-    setState(() {
-      _scannedStudent = null;
-      _isScanning = true;
-      _isProcessingAI = false;
-    });
-
-    _startLiveFaceDetection();
-  } catch (e) {
-    debugPrint('Lỗi ghi nhận điểm danh: $e');
-  }
-}
 
   Future<void> _stopLiveFaceDetection() async {
-    if (_cameraController != null && 
+    if (_cameraController != null &&
         _cameraController!.value.isStreamingImages) {
       try {
         await _cameraController!.stopImageStream();
@@ -607,14 +600,23 @@ Future<void> _confirmAndScanNext() async {
               topRight: Radius.circular(28),
             ),
           ),
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              Container(
+                width: 40,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
               Row(
                 children: [
                   CircleAvatar(
-                    radius: 24,
+                    radius: 26,
                     backgroundColor: const Color(0xFFDBEAFE),
                     backgroundImage: _scannedStudent!['avatar_url'] != null
                         ? NetworkImage(_scannedStudent!['avatar_url'])
@@ -624,7 +626,8 @@ Future<void> _confirmAndScanNext() async {
                             _getInitials(_scannedStudent!['name']),
                             style: const TextStyle(
                               color: Color(0xFF1D4ED8),
-                              fontWeight: FontWeight.bold,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 15,
                             ),
                           )
                         : null,
@@ -636,25 +639,31 @@ Future<void> _confirmAndScanNext() async {
                       children: [
                         Text(
                           _scannedStudent!['name'],
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                            color: Colors.black87,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 16.5,
+                            color: Color(0xFF0F172A),
                           ),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${_scannedStudent!['class']} · điểm đón ${_scannedStudent!['stop']}',
+                          '${_scannedStudent!['class']} · ${_scannedStudent!['stop']}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            color: Colors.grey,
-                            fontSize: 12,
+                            color: Color(0xFF64748B),
+                            fontSize: 12.5,
                           ),
                         ),
                       ],
                     ),
                   ),
+                  const SizedBox(width: 8),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
                       color: const Color(0xFFDCFCE7),
                       borderRadius: BorderRadius.circular(12),
@@ -663,52 +672,58 @@ Future<void> _confirmAndScanNext() async {
                       'Khớp ${_scannedStudent!['confidence']}',
                       style: const TextStyle(
                         color: Color(0xFF15803D),
-                        fontWeight: FontWeight.bold,
+                        fontWeight: FontWeight.w800,
                         fontSize: 12,
                       ),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+                padding:
+                    const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFDCFCE7),
-                  borderRadius: BorderRadius.circular(12),
+                  color: const Color(0xFFF0FDF4),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFBBF7D0)),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.check_circle, color: Color(0xFF166534), size: 18),
+                    const Icon(Icons.check_circle_rounded,
+                        color: Color(0xFF16A34A), size: 20),
                     const SizedBox(width: 8),
-                    Text(
-                      '${_scannedStudent!['mode'] == 'DROPOFF' ? 'Xác nhận xuống xe' : 'Xác nhận lên xe'} lúc ${_scannedStudent!['time']}',
-                      style: const TextStyle(
-                        color: Color(0xFF166534),
-                        fontWeight: FontWeight.bold,
-                        fontSize: 12,
+                    Expanded(
+                      child: Text(
+                        '${_scannedStudent!['mode'] == 'DROPOFF' ? 'Xác nhận xuống xe' : 'Xác nhận lên xe'} lúc ${_scannedStudent!['time']}',
+                        style: const TextStyle(
+                          color: Color(0xFF166534),
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
-                height: 44,
+                height: 48,
                 child: ElevatedButton.icon(
                   onPressed: () {
                     Navigator.pop(context);
                     _confirmAndScanNext();
                   },
-                  icon: const Icon(Icons.camera_alt, color: Colors.white, size: 18),
+                  icon: const Icon(Icons.camera_alt_rounded,
+                      color: Colors.white, size: 19),
                   label: const Text(
                     'Quét học sinh tiếp theo',
                     style: TextStyle(
                       color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
                   style: ElevatedButton.styleFrom(
@@ -722,23 +737,24 @@ Future<void> _confirmAndScanNext() async {
               const SizedBox(height: 8),
               SizedBox(
                 width: double.infinity,
-                height: 42,
+                height: 44,
                 child: OutlinedButton.icon(
                   onPressed: () {
                     Navigator.pop(context);
                     Navigator.pop(context);
                   },
-                  icon: const Icon(Icons.front_hand, size: 16, color: Colors.black87),
+                  icon: const Icon(Icons.front_hand_outlined,
+                      size: 16, color: Color(0xFF334155)),
                   label: const Text(
                     'Không đúng? Chọn thủ công',
                     style: TextStyle(
-                      color: Colors.black87,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF334155),
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                   style: OutlinedButton.styleFrom(
-                    side: const BorderSide(color: Color(0xFFE5E7EB)),
+                    side: const BorderSide(color: Color(0xFFE2E8F0)),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),
@@ -752,9 +768,64 @@ Future<void> _confirmAndScanNext() async {
     );
   }
 
+  Widget _modeButton({
+    required String value,
+    required IconData icon,
+    required String label,
+    required Color activeColor,
+  }) {
+    final selected = _direction.value == value;
+    final locked = _isProcessingAI || _scannedStudent != null;
+    return Expanded(
+      child: GestureDetector(
+        onTap: locked ? null : () => _direction.value = value,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          decoration: BoxDecoration(
+            color: selected ? activeColor : Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                      color: activeColor.withValues(alpha: 0.35),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? Colors.white : Colors.white60,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: selected ? Colors.white : Colors.white70,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 12.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
-    _faceNetService.close(); // 🟢 Giải phóng bộ nhớ mô hình AI
+    _faceNetService.close();
     _faceDetector.close();
     _animationController.dispose();
     _cameraController?.dispose();
@@ -765,185 +836,349 @@ Future<void> _confirmAndScanNext() async {
 
   @override
   Widget build(BuildContext context) {
-    final mediaQuery = MediaQuery.of(context);
-    final screenWidth = mediaQuery.size.width;
-    final screenHeight = mediaQuery.size.height;
-    final cameraAreaHeight = screenHeight * 0.58;
+    final screenWidth = MediaQuery.of(context).size.width;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0F172A),
+      backgroundColor: const Color(0xFF091124),
       body: SafeArea(
         child: Column(
           children: [
+            // 1. TOP BAR
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
               child: Row(
                 children: [
-                  CircleAvatar(
-                    backgroundColor: Colors.white.withOpacity(0.15),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.14)),
+                    ),
                     child: IconButton(
-                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                      icon: const Icon(Icons.arrow_back_ios_new_rounded,
+                          color: Colors.white, size: 19),
                       onPressed: () => Navigator.pop(context),
+                      tooltip: 'Quay lại',
                     ),
                   ),
                   const SizedBox(width: 12),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _isDropoff
+                              ? 'Quét mặt xuống xe'
+                              : 'Quét mặt lên xe',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${widget.stopName} · ${widget.routeName}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.72),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // 2. THANH CHUYỂN CHẾ ĐỘ LÊN XE / XUỐNG XE
+            Container(
+              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF16223B),
+                borderRadius: BorderRadius.circular(16),
+                border:
+                    Border.all(color: Colors.white.withValues(alpha: 0.08)),
+              ),
+              child: Row(
+                children: [
+                  _modeButton(
+                    value: 'PICKUP',
+                    icon: Icons.login_rounded,
+                    label: 'LÊN XE',
+                    activeColor: const Color(0xFF2563EB),
+                  ),
+                  _modeButton(
+                    value: 'DROPOFF',
+                    icon: Icons.logout_rounded,
+                    label: 'XUỐNG XE',
+                    activeColor: const Color(0xFFDC2626),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 8),
+
+            // 3. KHUNG CAMERA
+            Expanded(
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 16),
+                width: screenWidth - 32,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(28),
+                  color: const Color(0xFF16223B),
+                  border: Border.all(
+                    color: _scannedStudent != null
+                        ? const Color(0xFF22C55E)
+                        : (_isProcessingAI
+                            ? const Color(0xFF3B82F6)
+                            : Colors.white.withValues(alpha: 0.14)),
+                    width: 2,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.4),
+                      blurRadius: 20,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(26),
+                  child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      Text(
-                        _isDropoff
-                            ? 'Điểm danh xuống xe (AI MobileFaceNet)'
-                            : 'Điểm danh lên xe (AI MobileFaceNet)',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
+                      _isCameraInitialized && _cameraController != null
+                          ? FittedBox(
+                              fit: BoxFit.cover,
+                              child: SizedBox(
+                                width: _cameraController!
+                                        .value.previewSize?.height ??
+                                    screenWidth,
+                                height: _cameraController!
+                                        .value.previewSize?.width ??
+                                    500,
+                                child: CameraPreview(_cameraController!),
+                              ),
+                            )
+                          : const Center(
+                              child: CircularProgressIndicator(
+                                  color: Color(0xFF3B82F6)),
+                            ),
+
+                      AnimatedBuilder(
+                        animation: _scanAnimation,
+                        builder: (context, _) {
+                          return CustomPaint(
+                            painter: ScannerOverlayPainter(
+                              isSuccess: _scannedStudent != null,
+                              scanProgress: _scanAnimation.value,
+                              isScanning: _isScanning,
+                            ),
+                          );
+                        },
+                      ),
+
+                      // Thông báo trạng thái nhận diện
+                      Positioned(
+                        top: 14,
+                        left: 14,
+                        right: 14,
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 250),
+                          transitionBuilder: (child, anim) => FadeTransition(
+                            opacity: anim,
+                            child: SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(0, -0.3),
+                                end: Offset.zero,
+                              ).animate(anim),
+                              child: child,
+                            ),
+                          ),
+                          child: _notice == null
+                              ? const SizedBox.shrink(key: ValueKey('no-notice'))
+                              : KeyedSubtree(
+                                  key: ValueKey(identityHashCode(_notice)),
+                                  child: _buildNoticeCard(_notice!),
+                                ),
                         ),
                       ),
-                      Text(
-                        '${widget.stopName} · ${widget.routeName}',
-                        style: TextStyle(
-                          color: Colors.white.withOpacity(0.7),
-                          fontSize: 12,
+
+                      // Thanh công cụ dưới camera: Badge AI + Đổi camera + Flash
+                      Positioned(
+                        bottom: 14,
+                        left: 14,
+                        right: 14,
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF091124)
+                                    .withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                    color:
+                                        Colors.white.withValues(alpha: 0.15)),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.auto_awesome_rounded,
+                                      color: Color(0xFF4ADE80), size: 15),
+                                  SizedBox(width: 6),
+                                  Text(
+                                    'AI MobileFaceNet',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const Spacer(),
+                            if ((_cameras?.length ?? 0) > 1) ...[
+                              _cameraActionBtn(
+                                icon: Icons.cameraswitch_rounded,
+                                onTap: _switchCamera,
+                                tooltip: 'Đổi camera',
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            _cameraActionBtn(
+                              icon: _isFlashOn
+                                  ? Icons.flash_on_rounded
+                                  : Icons.flash_off_rounded,
+                              isActive: _isFlashOn,
+                              onTap: _toggleFlash,
+                              tooltip: 'Đèn flash',
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
-                  const Spacer(),
+                ),
+              ),
+            ),
+
+            // 4. THẺ HƯỚNG DẪN PHÍA DƯỚI KHUNG CAMERA (KHÔNG CÒN THANH TIẾN ĐỘ)
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF16223B),
+                borderRadius: BorderRadius.circular(20),
+                border:
+                    Border.all(color: Colors.white.withValues(alpha: 0.08)),
+              ),
+              child: Row(
+                children: [
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    width: 36,
+                    height: 36,
                     decoration: BoxDecoration(
-                      color: const Color(0xFFFACC15),
-                      borderRadius: BorderRadius.circular(20),
+                      color: _isProcessingAI
+                          ? const Color(0xFF2563EB).withValues(alpha: 0.25)
+                          : const Color(0xFF10B981).withValues(alpha: 0.2),
+                      shape: BoxShape.circle,
                     ),
-                    child: Text(
-                      '$_boardedCount/$_totalCount',
-                      style: const TextStyle(
-                        color: Colors.black,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                      ),
+                    child: _isProcessingAI
+                        ? const Padding(
+                            padding: EdgeInsets.all(8.0),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: Color(0xFF60A5FA),
+                            ),
+                          )
+                        : const Icon(
+                            Icons.face_retouching_natural_rounded,
+                            color: Color(0xFF34D399),
+                            size: 20,
+                          ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _isProcessingAI
+                              ? 'Đang nhận diện khuôn mặt...'
+                              : 'Đưa khuôn mặt vào khung oval',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13.5,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _isDropoff
+                              ? 'Hệ thống tự động ghi nhận học sinh xuống xe'
+                              : 'Hệ thống tự động ghi nhận học sinh lên xe',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.65),
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
             ),
-
-            const SizedBox(height: 8),
-
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 16),
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.1),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Row(
-                children: [
-                  _modeButton('PICKUP', 'LÊN XE', const Color(0xFF2563EB)),
-                  _modeButton('DROPOFF', 'XUỐNG XE', const Color(0xFFDC2626)),
-                ],
-              ),
-            ),
-            const SizedBox(height: 8),
-
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 16),
-              height: cameraAreaHeight,
-              width: screenWidth - 32,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(24),
-                color: const Color(0xFF1E293B),
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _isCameraInitialized && _cameraController != null
-                        ? FittedBox(
-                            fit: BoxFit.cover,
-                            child: SizedBox(
-                              width: _cameraController!.value.previewSize?.height ?? screenWidth,
-                              height: _cameraController!.value.previewSize?.width ?? cameraAreaHeight,
-                              child: CameraPreview(_cameraController!),
-                            ),
-                          )
-                        : const Center(
-                            child: CircularProgressIndicator(color: Colors.blueAccent),
-                          ),
-
-                    CustomPaint(
-                      painter: ScannerOverlayPainter(
-                        isSuccess: _scannedStudent != null,
-                        scanProgress: _scanAnimation.value,
-                        isScanning: _isScanning,
-                      ),
-                    ),
-
-                    Positioned(
-                      top: 12,
-                      left: 12,
-                      right: 12,
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 250),
-                        transitionBuilder: (child, anim) => FadeTransition(
-                          opacity: anim,
-                          child: SlideTransition(
-                            position: Tween<Offset>(
-                              begin: const Offset(0, -0.3),
-                              end: Offset.zero,
-                            ).animate(anim),
-                            child: child,
-                          ),
-                        ),
-                        child: _notice == null
-                            ? const SizedBox.shrink(key: ValueKey('no-notice'))
-                            : KeyedSubtree(
-                                key: ValueKey(identityHashCode(_notice)),
-                                child: _buildNoticeCard(_notice!),
-                              ),
-                      ),
-                    ),
-
-                    Positioned(
-                      bottom: 16,
-                      left: 16,
-                      right: 16,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withOpacity(0.65),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: const Row(
-                              children: [
-                                Icon(Icons.psychology, color: Colors.greenAccent, size: 14),
-                                SizedBox(width: 6),
-                                Text(
-                                  'AI MobileFaceNet · Offline',
-                                  style: TextStyle(color: Colors.white70, fontSize: 11),
-                                ),
-                              ],
-                            ),
-                          ),
-                          CircleAvatar(
-                            radius: 18,
-                            backgroundColor: Colors.black.withOpacity(0.65),
-                            child: const Icon(Icons.flash_on, color: Colors.white, size: 16),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cameraActionBtn({
+    required IconData icon,
+    required VoidCallback onTap,
+    required String tooltip,
+    bool isActive = false,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: isActive
+            ? const Color(0xFFFACC15)
+            : const Color(0xFF091124).withValues(alpha: 0.78),
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: isActive
+                    ? const Color(0xFFFACC15)
+                    : Colors.white.withValues(alpha: 0.18),
+              ),
+            ),
+            child: Icon(
+              icon,
+              color: isActive ? const Color(0xFF0F172A) : Colors.white,
+              size: 18,
+            ),
+          ),
         ),
       ),
     );
@@ -973,8 +1208,8 @@ class ScannerOverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height * 0.48);
-    final ovalWidth = size.width * 0.58;
+    final center = Offset(size.width / 2, size.height * 0.47);
+    final ovalWidth = size.width * 0.60;
     final ovalHeight = size.height * 0.52;
     final ovalRect = Rect.fromCenter(
       center: center,
@@ -993,7 +1228,7 @@ class ScannerOverlayPainter extends CustomPainter {
     );
 
     final paintOverlay = Paint()
-      ..color = Colors.black.withOpacity(0.40)
+      ..color = Colors.black.withValues(alpha: 0.42)
       ..style = PaintingStyle.fill;
 
     canvas.drawPath(overlayPath, paintOverlay);
@@ -1001,18 +1236,18 @@ class ScannerOverlayPainter extends CustomPainter {
     final paintBorder = Paint()
       ..color = isSuccess ? const Color(0xFF22C55E) : const Color(0xFF10B981)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.5;
+      ..strokeWidth = 3.2;
     canvas.drawOval(ovalRect, paintBorder);
 
     if (isScanning && !isSuccess) {
       final laserY = ovalRect.top + (ovalRect.height * scanProgress);
       final laserPaint = Paint()
-        ..color = const Color(0xFF3B82F6)
+        ..color = const Color(0xFF38BDF8)
         ..strokeWidth = 3.0;
 
       canvas.drawLine(
-        Offset(ovalRect.left + 15, laserY),
-        Offset(ovalRect.right - 15, laserY),
+        Offset(ovalRect.left + 16, laserY),
+        Offset(ovalRect.right - 16, laserY),
         laserPaint,
       );
     }
@@ -1079,6 +1314,7 @@ class ScannerOverlayPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant ScannerOverlayPainter oldDelegate) {
     return oldDelegate.scanProgress != scanProgress ||
-        oldDelegate.isSuccess != isSuccess;
+        oldDelegate.isSuccess != isSuccess ||
+        oldDelegate.isScanning != isScanning;
   }
 }

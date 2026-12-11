@@ -132,7 +132,7 @@ class _ChatbotPageState extends ConsumerState<ChatbotPage> {
       child: Stack(
         children: [
           Positioned(
-            top: -40,
+            top: -30,
             right: -30,
             child: Container(
               width: 130,

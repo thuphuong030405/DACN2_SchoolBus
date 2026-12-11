@@ -14,6 +14,7 @@ class DriverDashboardPage extends StatefulWidget {
 class _DriverDashboardPageState extends State<DriverDashboardPage> {
   final _supabase = Supabase.instance.client;
   late Future<List<TripRow>> _tripsFuture;
+  String _driverName = 'Tài xế';
 
   @override
   void initState() {
@@ -22,16 +23,30 @@ class _DriverDashboardPageState extends State<DriverDashboardPage> {
   }
 
   Future<List<TripRow>> _loadTodayAssignedTrips() async {
-    final userId = _supabase.auth.currentUser?.id;
+    final currentUser = _supabase.auth.currentUser;
+    final userId = currentUser?.id;
     if (userId == null) return [];
 
     final driverRow = await _supabase
         .from('drivers')
-        .select('driver_id')
+        .select('driver_id, users(full_name)')
         .eq('user_id', userId)
         .maybeSingle();
 
     final actualDriverId = driverRow?['driver_id'];
+    final userObj = driverRow?['users'] as Map<String, dynamic>?;
+    final fetchedName = (userObj?['full_name'] ??
+            currentUser?.userMetadata?['full_name'] ??
+            '')
+        .toString()
+        .trim();
+
+    if (mounted) {
+      setState(() {
+        _driverName = fetchedName.isNotEmpty ? fetchedName : 'Tài xế';
+      });
+    }
+
     if (actualDriverId == null) return [];
 
     final today = DateTime.now().toIso8601String().split('T').first;
@@ -105,29 +120,68 @@ class _DriverDashboardPageState extends State<DriverDashboardPage> {
                       children: [
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Lịch chạy hôm nay',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 23,
-                                    fontWeight: FontWeight.w800,
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 5),
+                                    margin: const EdgeInsets.only(bottom: 10),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white.withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(
+                                        color: Colors.white.withValues(alpha: 0.22),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(
+                                          Icons.account_circle_rounded,
+                                          color: Color(0xFFFACC15),
+                                          size: 16,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Flexible(
+                                          child: Text(
+                                            'Tài xế: $_driverName',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  _formatTodayDate(),
-                                  style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.85),
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w500,
+                                  const Text(
+                                    'Lịch chạy hôm nay',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 23,
+                                      fontWeight: FontWeight.w800,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _formatTodayDate(),
+                                    style: TextStyle(
+                                      color: Colors.white.withValues(alpha: 0.85),
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
+                            const SizedBox(width: 12),
                             Container(
                               decoration: BoxDecoration(
                                 color: Colors.white.withValues(alpha: 0.16),
